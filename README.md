@@ -71,14 +71,24 @@ Airbnb listing data (Sydney, May 2020 – April 2021) is combined with 2016 Cens
 
 ## Part 3 — Loading the remaining data
 
-The dbt project was validated in a staging environment before promotion to production, keeping dev and prod schemas fully separate (this also avoided a naming collision where dbt's own Bronze output would otherwise overwrite the Airflow-managed Bronze tables). Remaining Airbnb months were then loaded incrementally, in chronological order, into production.
-
+With Bronze/Silver/Gold designed and working in Part 2, this stage was about safely promoting the pipeline from development to production and backfilling the rest of the Airbnb history.
+ 
+**Dev/staging first.** The dbt project was pointed at a set of staging schemas (`dbt_ssaito_bronze`, `dbt_ssaito_silver`, `dbt_ssaito_gold` in the original build — rename to suit your own project) so models, transformations, and snapshots could be validated without touching production data or tables anyone else depends on.
+ 
+**Schema collision with Airflow.** One issue surfaced during this validation: Airflow had already created a `bronze` schema in Postgres to hold its raw loads, and dbt's own default target schema was also named `bronze`. Running dbt in that configuration caused it to attempt to overwrite the Airflow-managed Bronze tables. This was resolved by giving the dbt-managed schemas their own distinct names (`dbt_bronze`, `dbt_silver`, `dbt_gold`) so the two tools never write to the same schema, even though they share the same physical Postgres instance.
+ 
 ![Postgres schemas](docs/images/fig4-postgres-schemas.png)
-
+*Staging (`dbt_ssaito_*`) and production (`dbt_bronze`/`dbt_silver`/`dbt_gold`) schemas coexisting alongside Airflow's own `bronze` schema.*
+ 
+**Promotion to production.** Once models and snapshots ran cleanly in staging, the same dbt project was deployed against the production schemas, which hold the final tables and views used for analysis — the Gold star schema (`g_dim_host`, `g_dim_property`, `g_facts_listing`) and the three datamart views described in Part 2.
+ 
 ![Gold layer tables](docs/images/fig5-gold-layer-tables.png)
-
+*Gold layer star schema and datamart views, mirrored consistently across staging and production.*
+ 
+**Incremental backfill.** The remaining eleven Airbnb monthly files (June 2020 → April 2021) were loaded one at a time, in chronological order, rather than all at once. Loading month-by-month makes it possible to confirm each snapshot captures changes correctly before moving on, and keeps the SCD2 history in Silver/Gold accurate as listings, hosts, and properties change over time.
+ 
 ![dbt production runs](docs/images/fig6-dbt-production-runs.png)
-*Successful incremental production runs after promotion from staging.*
+*Production run history — each run corresponds to one monthly Airbnb file being processed through Bronze → Silver → Gold, all completing successfully.*
 
 ## Part 4 — Ad-hoc analysis (`part_4.sql`)
 
@@ -111,3 +121,13 @@ Five business questions were explored against the Gold datamarts:
 2. Place source CSVs where `dag.py` expects them and trigger the DAG to populate Bronze.
 3. Run `dbt snapshot && dbt run` inside `dbt-repo/` to build Silver and Gold.
 4. Use `part_1.sql` / `part_4.sql` for the raw-load helper queries and ad-hoc analysis respectively.
+
+## Key learnings
+ 
+- **Keep orchestration and transformation tools in separate namespaces.** Airflow and dbt sharing a Postgres instance is fine, but letting them share a schema name isn't — the `bronze` naming collision in Part 3 was a good reminder to namespace explicitly rather than rely on defaults.
+- **Read messy source columns as strings first, cast later.** Letting pandas infer types straight from the Airbnb CSVs caused inconsistent typing across monthly files; reading everything as strings into Bronze and doing controlled casting in Silver avoided silent data corruption.
+- **Snapshots are the right tool for slowly changing dimensions, but the strategy matters.** A timestamp strategy (keyed off `scraped_date`) suited the listing snapshot, where a new scrape genuinely means a new state to capture. A check strategy suited host/property snapshots, where changes are inferred by comparing field values rather than trusting a timestamp — using the wrong strategy in either direction would have either missed changes or created spurious history.
+- **Idempotent loads matter as much as the loads themselves.** Truncating target tables before each Airflow load, and archiving processed files afterward, made re-runs safe and prevented duplicate records without needing more complex upsert logic at this stage.
+- **Load incrementally and validate as you go.** Backfilling month-by-month rather than all at once made it possible to catch data issues (like the July 2020 file's mismatched scraped dates) early, and confirmed the SCD2 logic in Silver/Gold behaved correctly before trusting a full year of history.
+- **Demographic context changes how you read "performance."** Revenue-per-listing numbers look very different once mapped against Census income, household size, and citizenship data — a plain revenue ranking would have missed the relationship between LGA affluence and both listing performance and hosts' ability to cover mortgage repayments.
+- **Data validation gaps compound downstream.** Not filtering out-of-range `scraped_date` values (Part 4 conclusion) was a small oversight in isolation, but it's exactly the kind of gap that quietly skews time-based aggregates — worth catching at the Bronze/Silver boundary rather than after Gold is built.
